@@ -52,9 +52,13 @@ classifiers = [
 dependencies = [
     "h5py",
     "hdf5storage",
-    "netcdf4==1.6.4", # 1.7.1 conflicts with h5py github.com/Unidata/netcdf4-python/issues/1343
-    "numpy<2", # hdf5storage does not support numpy 2 (yet)
-    "pandas<2",
+    # Relaxed 2026-12-10 (Mostafa) so PyStemmusScope installs next to modflowapi, flopy and geopandas (NumPy 2,
+    # pandas 2). netCDF4 1.7.1 only: its pip wheel bundles an HDF5 that clashes with h5py's
+    # (github.com/Unidata/netcdf4-python/issues/1343); install netcdf4 and h5py from conda-forge to share one HDF5.
+    # NumPy 2: hdf5storage gets the removed NumPy aliases back from PyStemmusScope/_numpy_compat.py.
+    "netcdf4>=1.6.4,!=1.7.1",
+    "numpy>=1.24",
+    "pandas>=1.5",
     "xarray",
     "rioxarray",  # required for interacting with .tiff files
     "scipy",  # required for xarray's interpolate

@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-10 (local changes, Mostafa)
+
+### Changed:
+
+- Dependencies relaxed so PyStemmusScope installs next to modflowapi, flopy and geopandas (NumPy 2, pandas 2):
+  `numpy>=1.24` (was `<2`), `pandas>=1.5` (was `<2`), `netcdf4>=1.6.4,!=1.7.1` (was `==1.6.4`). netCDF4 1.7.1
+  is still excluded: its pip wheel bundles an HDF5 that clashes with h5py's; install netcdf4 and h5py from
+  conda-forge so they share one HDF5 library.
+- New `PyStemmusScope/_numpy_compat.py`, imported before hdf5storage in `forcing_io.py` and `soil_io.py`: puts back
+  the NumPy aliases removed in NumPy 2 (`np.unicode_` etc.) that hdf5storage 0.1.x still uses (the same renames
+  as hdf5storage PR #134). No effect with NumPy 1.
+- `soil_io.py`: the initial soil values are taken with `_scalar()` instead of `float(da.values)` (deprecated for
+  1-element arrays since NumPy 1.25).
+
 ## [0.4.0] - 2024-02-08
 
 ### Added:

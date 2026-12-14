@@ -132,7 +132,7 @@ def check_location_fmt(loc: str) -> tuple[Union[str, LatLonFmt, BBoxFmt], str]:
     # Matches a floating-point like number. I.e., 5.23 or -2.0
     flstr = r"[+-]?\d*[\.]?\d*"
 
-    site_pattern = r"[A-Z]{2}-([A-z]|\d){3}"
+    site_pattern = r"[A-Z]{2}-([A-z]|\d){3}(-[A-Za-z0-9]+)*"  # 0.5.1: optional suffix, e.g. PT-Cdl-grass2
     latlon_pattern = rf"\(({flstr}),\s?({flstr})\)"
     bbox_pattern = rf"\(\(({flstr}),\s?({flstr})\),\s?\(({flstr}),\s?({flstr})\)\)"
 

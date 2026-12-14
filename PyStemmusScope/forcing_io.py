@@ -1,6 +1,7 @@
 """Module for forcing data input and output operations."""
 from pathlib import Path
 import dask
+from PyStemmusScope import _numpy_compat  # noqa: F401  (before hdf5storage; NumPy 2)
 import hdf5storage
 import numpy as np
 import xarray as xr
@@ -86,11 +87,9 @@ def read_forcing_data_plumber2(forcing_file: Path, start_time: str, end_time: st
     # Load in non-timedependent variables
     data["sitename"] = forcing_file.name.split("_")[0]
 
-    # Forcing data timestep size in seconds
-    time_delta = (
-        ds_forcing.time.values[1] - ds_forcing.time.values[0]
-    ) / np.timedelta64(1, "s")
-    data["DELT"] = time_delta.astype(float)
+    # Forcing data timestep size in seconds. The model time step (DELT) is the forcing
+    # time step, so the forcing must be regularly spaced (v22: checked, added by Mostafa).
+    data["DELT"] = forcing_timestep_seconds(ds_forcing["time"])
     data["total_timesteps"] = ds_forcing.time.size
 
     data["latitude"] = ds_forcing["latitude"].values
@@ -107,6 +106,58 @@ def read_forcing_data_plumber2(forcing_file: Path, start_time: str, end_time: st
     data["Qair"] = ds_forcing["Qair"]
 
     return data
+
+
+def forcing_timestep_seconds(time: xr.DataArray) -> float:
+    """Return the time step (s) of a regularly spaced time axis.
+
+    STEMMUS_SCOPE runs one model time step per forcing record (DELT = forcing time
+    step), so all time steps must be equal.
+
+    Args:
+        time: Time coordinate of the forcing data.
+
+    Returns:
+        The time step in seconds.
+    """
+    if time.size < 2:  # noqa: PLR2004
+        msg = "The forcing needs at least two time steps to derive the model time step."
+        raise ValueError(msg)
+    steps = np.diff(time.values) / np.timedelta64(1, "s")
+    if not np.all(steps == steps[0]):
+        unique_steps = np.unique(steps)
+        msg = (
+            "The forcing time steps are not all equal "
+            f"(found {unique_steps[:5]} s). STEMMUS_SCOPE uses the forcing time step as "
+            "model time step, so the forcing must be regularly spaced."
+        )
+        raise ValueError(msg)
+    if 86400 % steps[0] != 0:
+        msg = (
+            f"The forcing time step ({steps[0]} s) does not divide a day (86400 s) "
+            "evenly; daily aggregation in the coupling would not line up."
+        )
+        raise ValueError(msg)
+    return float(steps[0])
+
+
+def get_global_timestep(config: dict) -> str:
+    """Model time step for global (lat/lon) runs, from the optional config key TimeStep.
+
+    In global mode the forcing is built from global datasets, so there is no forcing
+    file to take the time step from. TimeStep (seconds) sets it; default 1800 s.
+
+    Args:
+        config: The PyStemmusScope configuration dictionary.
+
+    Returns:
+        The time step in a pandas-timedelta compatible format, e.g. "1800s".
+    """
+    seconds = float(config.get("TimeStep", "1800").strip() or 1800)
+    if seconds <= 0 or 86400 % seconds != 0:
+        msg = f"TimeStep must be a positive divisor of 86400 s (found {seconds})."
+        raise ValueError(msg)
+    return f"{int(seconds)}s"
 
 
 def read_forcing_data_global(  # noqa:PLR0913 (too many arguments)
@@ -268,6 +319,7 @@ def prepare_forcing(config: dict) -> None:
             lon=loc[1],  # type: ignore
             start_time=np.datetime64(config["StartTime"]),
             end_time=np.datetime64(config["EndTime"]),
+            timestep=get_global_timestep(config),
         )
     else:
         raise NotImplementedError

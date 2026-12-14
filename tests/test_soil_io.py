@@ -131,3 +131,33 @@ def test_surf_var(lat, lon, expected_values):
     np.testing.assert_almost_equal(
         surf_dict["fmax"], expected_values["fmax"], decimal=4
     )
+
+
+def test_soil_group_depths(tmp_path):
+    """SoilGroup column of the soil layers file -> depth of each group; no column -> None."""
+    no_groups = tmp_path / "no_groups.csv"
+    no_groups.write_text("NL,LayThick (cm),RootDepth (cm)\n1,10,50\n2,20,\n3,30,\n")
+    assert soil_io._soil_group_depths(no_groups) is None
+    groups = tmp_path / "groups.csv"
+    groups.write_text("NL,LayThick (cm),RootDepth (cm),SoilGroup\n1,10,50,1\n2,20,,2\n3,30,,2\n")
+    depths = soil_io._soil_group_depths(groups)
+    np.testing.assert_allclose(depths, [5.0, (20 * 20 + 45 * 30) / 50])
+
+
+def test_depths_for_groups():
+    """Default soil layers without groups; per group the nearest default depth."""
+    assert soil_io._depths_for_groups(None) == (
+        soil_io.DEFAULT_SCHAAP_DEPTHS,
+        soil_io.DEFAULT_DEPTH_INDICES,
+    )
+    assert soil_io._depths_for_groups([2.0, 50.0, 450.0]) == ([0, 60, 200], [0, 5, 7])
+
+
+def test_group_initial_values():
+    """Per soil group the ERA5-Land level at its depth (a level boundary gives the level below)."""
+    data = {f"InitX{k}": 0.1 * k for k in range(7)}
+    data.update({f"InitT{k}": 10.0 + k for k in range(7)})
+    out = soil_io._group_initial_values(data, [3.0, 7.0, 55.0, 450.0])
+    np.testing.assert_allclose(out["InitX"], [0.1, 0.2, 0.3, 0.4])
+    np.testing.assert_allclose(out["InitT"], [11.0, 12.0, 13.0, 14.0])
+    np.testing.assert_allclose(out["InitDepth"], [3.0, 7.0, 55.0, 450.0])

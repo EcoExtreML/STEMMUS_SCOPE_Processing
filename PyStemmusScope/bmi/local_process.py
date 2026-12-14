@@ -2,6 +2,7 @@
 import os
 import platform
 import subprocess
+import time
 from pathlib import Path
 from time import sleep
 from typing import Union
@@ -86,7 +87,10 @@ class LocalStemmusScope:  # pragma: no cover
         """Initialize the process."""
         self.cfg_file = cfg_file
         config = read_config(cfg_file)
-        self.sleep_duration = int(config.get("SleepDuration", 10))
+        self.sleep_duration = int(config.get("SleepDuration", 10))  # no longer used (v22)
+        # v22 (added by Mostafa): finalize waits until the model process has exited, at most
+        # FinalizeTimeout seconds (config, default 86400 s = 1 day), instead of a fixed sleep.
+        self.finalize_timeout = float(config.get("FinalizeTimeout", 86400))
 
         exe_file = find_exe(config)
         args = [exe_file, cfg_file, "bmi"]
@@ -151,13 +155,42 @@ class LocalStemmusScope:  # pragma: no cover
         _model_is_ready(self.process)
 
     def finalize(self) -> None:
-        """Finalize the model."""
+        """Finalize the model and wait until the model process has exited.
+
+        In finalize, STEMMUS_SCOPE converts the binary outputs of the whole run to CSV
+        files, which takes longer the longer the run. Before v22 the process was given a
+        fixed time (SleepDuration) and terminated if it had not finished, leaving
+        incomplete or missing CSV files. Now the process is waited for until it exits
+        (checked every second), at most FinalizeTimeout seconds. Its output is read while
+        waiting, so the model never blocks on a full output pipe.
+        """
         self.process = alive_process(self.process)
         self.process.stdin.write(b"finalize\n")  # type: ignore
-        sleep(self.sleep_duration)
-        if self.process.poll() != 0:
-            try:
+        assert self.process.stdout is not None  # required for type narrowing.
+
+        output = b""
+        deadline = time.monotonic() + self.finalize_timeout
+        while self.process.poll() is None:
+            chunk = self.process.stdout.read()  # non-blocking: None if nothing to read
+            if chunk:
+                output = (output + chunk)[-100_000:]  # keep the last part for messages
+            if time.monotonic() > deadline:
                 self.process.terminate()
-            finally:
-                msg = f"Model terminated with return code {self.process.poll()}"
-                raise ValueError(msg)
+                msg = (
+                    f"Model did not finish finalizing within {self.finalize_timeout:.0f} s "
+                    "(config key FinalizeTimeout); process terminated. CSV outputs may be "
+                    "incomplete."
+                )
+                raise TimeoutError(msg)
+            sleep(1)
+        rest = self.process.stdout.read()  # what was written just before the exit
+        if rest:
+            output = (output + rest)[-100_000:]
+
+        if self.process.returncode != 0 or MATLAB_ERROR in output:
+            msg = (
+                f"Model terminated with return code {self.process.returncode}"
+                + (" after a Matlab error; see the log in the output directory"
+                   if MATLAB_ERROR in output else "")
+            )
+            raise ValueError(msg)

@@ -1,11 +1,18 @@
 """Module for the soil data IO of PyStemmusScope."""
+from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
+from PyStemmusScope import _numpy_compat  # noqa: F401  (before hdf5storage; NumPy 2)
 import hdf5storage
 import numpy as np
 import xarray as xr
 from . import utils
 from . import variable_conversion as vc
+
+# Default soil layers of STEMMUS-SCOPE: depths (cm) read from the Schaap data, and the levels (0-7) of the lambda and
+# soil composition files that belong to them.
+DEFAULT_SCHAAP_DEPTHS = [0, 5, 30, 60, 100, 200]
+DEFAULT_DEPTH_INDICES = [0, 2, 4, 5, 6, 7]
 
 
 def _open_multifile_datasets(
@@ -185,26 +192,100 @@ def _read_surface_data(soil_data_path: Path, lat: float, lon: float) -> dict:
     return {"fmax": fmax}
 
 
-def _collect_soil_data(soil_data_path: Path, lat: float, lon: float) -> dict:
+def _soil_group_depths(layers_file: Path) -> list[float] | None:
+    """Representative depth (cm) of each soil group of a soil layers file.
+
+    The soil layers file (input_soilLayThick.csv) may have a column SoilGroup: the soil group (1, 2, ..., N) of each
+    layer. STEMMUS-SCOPE then gives every layer the soil parameters of its group, so soil_parameters.mat needs one
+    value per group. The representative depth of a group is the thickness-weighted mean depth of its layers. A group
+    number without layers takes the depth of the group before it.
+
+    Args:
+        layers_file: Path to the soil layers file (columns: NL, layer thickness in cm, rooting depth, ...).
+
+    Returns:
+        The depth of each group (cm), or None if the file has no SoilGroup column (or an empty one).
+    """
+    lines = [ln.strip() for ln in Path(layers_file).read_text().splitlines() if ln.strip()]
+    names = [n.strip().lower() for n in lines[0].split(",")]
+    col = next((i for i, n in enumerate(names) if n.startswith("soilgroup")), None)
+    if col is None:
+        return None
+    thick, groups = [], []
+    for ln in lines[1:]:
+        parts = [x.strip() for x in ln.split(",")]
+        thick.append(float(parts[1]))
+        groups.append(float(parts[col]) if col < len(parts) and parts[col] else 0.0)
+    groups_arr = np.array(groups)
+    if not np.any(groups_arr > 0):
+        return None
+    if np.any(groups_arr < 1) or np.any(groups_arr != np.round(groups_arr)):
+        raise ValueError(f"{layers_file}: SoilGroup must be a whole number >= 1 in every layer (or empty in all)")
+    dz = np.array(thick)
+    mid = np.cumsum(dz) - dz / 2
+    depths: list[float] = []
+    for g in range(1, int(groups_arr.max()) + 1):
+        sel = groups_arr == g
+        depths.append(float(np.sum(mid[sel] * dz[sel]) / np.sum(dz[sel])) if sel.any()
+                      else (depths[-1] if depths else 0.0))
+    return depths
+
+
+def _config_group_depths(config: dict) -> list[float] | None:
+    """Depth (cm) of each soil group of the soil layers file of the configuration, or None without soil groups.
+
+    The file is the copy in InputPath (made by create_io_dir), else the path of `soil_layers_thickness`.
+    """
+    if not config.get("soil_layers_thickness"):
+        return None
+    layers_file = Path(config["InputPath"]) / Path(config["soil_layers_thickness"]).name
+    if not layers_file.is_file():
+        layers_file = Path(config["soil_layers_thickness"])
+    return _soil_group_depths(layers_file) if layers_file.is_file() else None
+
+
+def _depths_for_groups(group_depths: list[float] | None) -> tuple[list[int], list[int]]:
+    """Schaap depths and lambda / composition levels: the defaults, or per soil group the nearest default depth.
+
+    Args:
+        group_depths: Representative depth (cm) of each soil group, or None for the default soil layers.
+
+    Returns:
+        Schaap depths (cm) and depth indices (0-7), one per soil layer or soil group.
+    """
+    if group_depths is None:
+        return list(DEFAULT_SCHAAP_DEPTHS), list(DEFAULT_DEPTH_INDICES)
+    ref = np.array(DEFAULT_SCHAAP_DEPTHS, dtype=float)
+    k = [int(np.argmin(np.abs(ref - d))) for d in group_depths]   # ties: the shallower depth
+    return [DEFAULT_SCHAAP_DEPTHS[i] for i in k], [DEFAULT_DEPTH_INDICES[i] for i in k]
+
+
+def _collect_soil_data(
+    soil_data_path: Path, lat: float, lon: float, group_depths: list[float] | None = None
+) -> dict:
     """Call and merge all individual data collectors into a single write-ready dict.
 
     Args:
         soil_data_path: Path to the directory which contains the soil data.
         lat: Latitude of the site of interest (in degrees North)
         lon: Longitude of the site of interest (in degrees East)
+        group_depths: Representative depth (cm) of each soil group (SoilGroup column of the soil layers file), or
+            None for the default soil layers (6 values per parameter).
 
     Returns:
         dict: Dictionary containing all the processed soil property data.
     """
     lambda_directory = soil_data_path / "lambda"
 
-    schaap_depths = [0, 5, 30, 60, 100, 200]
-    depth_indices = [0, 2, 4, 5, 6, 7]
+    schaap_depths, depth_indices = _depths_for_groups(group_depths)
 
     matfiledata = _read_lambda_coef(lambda_directory, lat, lon, depth_indices)
     matfiledata.update(
         _read_hydraulic_parameters(soil_data_path, lat, lon, schaap_depths)
     )
+    if schaap_depths[0] != 0:  # surface values (Ks0, theta_s0) always at 0 cm, also with soil groups
+        surface = _read_hydraulic_parameters(soil_data_path, lat, lon, [0])
+        matfiledata["Ks0"], matfiledata["theta_s0"] = surface["Ks0"], surface["theta_s0"]
     matfiledata.update(_read_soil_composition(soil_data_path, lat, lon, depth_indices))
     matfiledata.update(_read_surface_data(soil_data_path, lat, lon))
 
@@ -222,8 +303,9 @@ def _retrieve_latlon(file: Path) -> tuple[float, float]:
             longitude in degrees E.
     """
     ds = xr.open_dataset(file)
-    lon = ds.longitude.values.flatten()
-    lat = ds.latitude.values.flatten()
+    # one value each (float): 1-element arrays fail in the soil readers with numpy >= 2.4
+    lon = float(ds.longitude.values.flatten()[0])
+    lat = float(ds.latitude.values.flatten()[0])
     return lat, lon
 
 
@@ -252,7 +334,10 @@ def prepare_soil_data(config: dict) -> None:
     else:
         raise NotImplementedError
 
-    matfiledata = _collect_soil_data(Path(config["SoilPropertyPath"]), lat, lon)
+    # soil groups (column SoilGroup of the soil layers file): one value per group
+    matfiledata = _collect_soil_data(
+        Path(config["SoilPropertyPath"]), lat, lon, _config_group_depths(config)
+    )
 
     hdf5storage.savemat(
         Path(config["InputPath"]) / "soil_parameters.mat",
@@ -288,12 +373,41 @@ def prepare_soil_init(config: dict) -> None:
     else:
         raise NotImplementedError
 
+    # soil groups (column SoilGroup of the soil layers file): also one initial value per group
+    group_depths = _config_group_depths(config)
+    if group_depths is not None:
+        matfiledata.update(_group_initial_values(matfiledata, group_depths))
+
     hdf5storage.savemat(
         Path(config["InputPath"]) / "soil_init.mat",
         mdict=matfiledata,
         appendmat=False,
     )
     utils.remove_dates_from_header(Path(config["InputPath"]) / "soil_init.mat")
+
+
+# ERA5-Land soil levels 1-4 (cm): 0-7, 7-28, 28-100, 100-289; deeper takes level 4
+ERA5_LEVEL_BOTTOMS = [7, 28, 100]
+
+
+def _group_initial_values(matfiledata: dict, group_depths: list[float]) -> dict:
+    """Initial soil moisture and temperature per soil group: the ERA5-Land level at the depth of each group.
+
+    Args:
+        matfiledata: The initial values of the default layers (InitX1-InitX4 and InitT1-InitT4 are ERA5-Land
+            levels 1-4).
+        group_depths: Representative depth (cm) of each soil group (as for the soil parameters).
+
+    Returns:
+        InitX, InitT and InitDepth (cm), one value per soil group. STEMMUS-SCOPE uses them instead of
+            InitX1-InitX6 / InitT1-InitT6 when the soil layers file has a SoilGroup column.
+    """
+    levels = [int(np.searchsorted(ERA5_LEVEL_BOTTOMS, d, side="right")) + 1 for d in group_depths]
+    return {
+        "InitX": np.array([matfiledata[f"InitX{k}"] for k in levels], dtype=float),
+        "InitT": np.array([matfiledata[f"InitT{k}"] for k in levels], dtype=float),
+        "InitDepth": np.array(group_depths, dtype=float),
+    }
 
 
 def _extract_soil_initial_variables(soil_init_ds: xr.Dataset):
@@ -312,23 +426,28 @@ def _extract_soil_initial_variables(soil_init_ds: xr.Dataset):
             soil condition values.
     """
     return {
-        "Tss": float(soil_init_ds["skt"].values) - 273.15,
-        "InitT0": float(soil_init_ds["skt"].values) - 273.15,
-        "InitT1": float(soil_init_ds["stl1"].values) - 273.15,
-        "InitT2": float(soil_init_ds["stl2"].values) - 273.15,
-        "InitT3": float(soil_init_ds["stl3"].values) - 273.15,
-        "InitT4": float(soil_init_ds["stl4"].values) - 273.15,
-        "InitT5": float(soil_init_ds["stl4"].values) - 273.15,
-        "InitT6": float(soil_init_ds["stl4"].values) - 273.15,
-        "InitX0": float(soil_init_ds["swvl1"].values),
-        "InitX1": float(soil_init_ds["swvl1"].values),
-        "InitX2": float(soil_init_ds["swvl2"].values),
-        "InitX3": float(soil_init_ds["swvl3"].values),
-        "InitX4": float(soil_init_ds["swvl4"].values),
-        "InitX5": float(soil_init_ds["swvl4"].values),
-        "InitX6": float(soil_init_ds["swvl4"].values),
-        "BtmX": float(soil_init_ds["swvl4"].values),
+        "Tss": _scalar(soil_init_ds["skt"]) - 273.15,
+        "InitT0": _scalar(soil_init_ds["skt"]) - 273.15,
+        "InitT1": _scalar(soil_init_ds["stl1"]) - 273.15,
+        "InitT2": _scalar(soil_init_ds["stl2"]) - 273.15,
+        "InitT3": _scalar(soil_init_ds["stl3"]) - 273.15,
+        "InitT4": _scalar(soil_init_ds["stl4"]) - 273.15,
+        "InitT5": _scalar(soil_init_ds["stl4"]) - 273.15,
+        "InitT6": _scalar(soil_init_ds["stl4"]) - 273.15,
+        "InitX0": _scalar(soil_init_ds["swvl1"]),
+        "InitX1": _scalar(soil_init_ds["swvl1"]),
+        "InitX2": _scalar(soil_init_ds["swvl2"]),
+        "InitX3": _scalar(soil_init_ds["swvl3"]),
+        "InitX4": _scalar(soil_init_ds["swvl4"]),
+        "InitX5": _scalar(soil_init_ds["swvl4"]),
+        "InitX6": _scalar(soil_init_ds["swvl4"]),
+        "BtmX": _scalar(soil_init_ds["swvl4"]),
     }
+
+
+def _scalar(da: xr.DataArray) -> float:
+    """Single value of a DataArray as a float (float() of a 1-element array is deprecated in NumPy >= 1.25)."""
+    return float(np.asarray(da.values).reshape(-1)[0])
 
 
 def _read_soil_initial_conditions_plumber2(

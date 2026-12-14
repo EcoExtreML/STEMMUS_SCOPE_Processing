@@ -59,6 +59,67 @@ def load_state(config: dict) -> h5py.File:
     return h5py.File(matfile, mode="a")
 
 
+# Slim BMI state (v22, added by Mostafa). Fixed variables that this file reads from the state, besides VARIABLES.
+SLIM_FIXED_PATHS: tuple[tuple[str, str], ...] = (
+    ("in", "TT"),  # soil_temperature
+    ("in", "GroundwaterSettings.GroundwaterCoupling"),  # groundwater_coupling_enabled
+    ("out", "ModelSettings.mN"),  # get_grid_size
+    ("out", "ModelSettings.DeltZ_R"),  # get_grid_z
+    ("out", "SiteProperties.longitude"),  # get_grid_x
+    ("out", "SiteProperties.latitude"),  # get_grid_y
+)
+
+
+def write_exchange_spec(config: dict) -> Union[Path, None]:
+    """Write bmi_variables.txt: the variables PyStemmusScope reads and sets (slim state, v22).
+
+    With this file, STEMMUS_SCOPE (v22 or later) reads only the input variables from the state file at each
+    update and writes a slim state with the current values of the listed variables, instead of loading and
+    saving all of bmiVarNames every 30-min step. KT, TimeStep(1) and bmiTime (= sum of TimeStep) are always
+    written by STEMMUS_SCOPE.
+
+    Config keys (optional):
+        BmiSlimState: 1 (default) = slim state; 0 = old behaviour (full state every step).
+        BmiExtraStatePaths: comma-separated dotted paths that other code reads directly from `state`
+            (e.g. "gwfluxes.recharge,SoilVariables.Theta_LL"); written as "out".
+
+    Returns:
+        Path of the written file, or None if the slim state is switched off.
+    """
+    spec_file = Path(config["OutputPath"]) / "bmi_variables.txt"
+    if str(config.get("BmiSlimState", "1")).strip() in ("0", "false", "False"):
+        if spec_file.exists():
+            spec_file.unlink()
+        return None
+
+    lines = [
+        "# Written by PyStemmusScope (BMI). kind path; kind = in (set by BMI), out (read), "
+        "series (read at index KT)",
+    ]
+    lines += [f"{kind} {path}" for kind, path in SLIM_FIXED_PATHS]
+    for var in VARIABLES:
+        if var.name == "soil_temperature":
+            continue  # TT, see SLIM_FIXED_PATHS
+        path = ".".join(var.keys)
+        if var.input:
+            kind = "in"
+        elif var.all_timesteps:
+            kind = "series"
+        else:
+            kind = "out"
+        lines.append(f"{kind} {path}")
+    extra = str(config.get("BmiExtraStatePaths", "")).strip()
+    for path in [p.strip() for p in extra.split(",") if p.strip()]:
+        lines.append(f"out {path}")
+    spec_file.write_text("\n".join(lines) + "\n")
+    return spec_file
+
+
+def is_slim(state: h5py.File) -> bool:
+    """Return True if the state file is a slim state (STEMMUS_SCOPE v22 with bmi_variables.txt)."""
+    return "bmiSlim" in state
+
+
 def get_variable(
     state: h5py.File, varname: str
 ) -> np.ndarray:  # noqa: PLR0911 PLR0912 C901
@@ -81,8 +142,11 @@ def get_variable(
     for _loc in VARNAME_LOC[varname]:
         _s = _s.get(_loc)
 
-    if MODEL_VARS[varname].all_timesteps:
-        return _s[0].astype(VARNAME_DTYPE[varname])[[int(state["KT"][0])]]
+    if MODEL_VARS[varname].all_timesteps and is_slim(state):
+        # slim state (v22): STEMMUS_SCOPE wrote only the element at index KT
+        return _s[0].astype(VARNAME_DTYPE[varname])
+    elif MODEL_VARS[varname].all_timesteps:
+        return _s[0].astype(VARNAME_DTYPE[varname])[[int(np.asarray(state["KT"]).ravel()[0])]]
     else:
         return _s[0].astype(VARNAME_DTYPE[varname])
 
@@ -236,6 +300,7 @@ class StemmusScopeBmi(InapplicableBmiMethods, Bmi):
             self.state_file.touch()  # Prevent docker messing up file permission.
 
         self._run_mode = get_run_mode(self.config)
+        write_exchange_spec(self.config)  # slim state (v22), before the model is initialized
 
         self._process = start_process(self._run_mode, config_file)
         self._process.initialize()
@@ -331,6 +396,10 @@ class StemmusScopeBmi(InapplicableBmiMethods, Bmi):
         if self.state is None:
             raise ValueError(NO_STATE_MSG)
 
+        if "bmiTime" in self.state:  # slim state (v22): sum of TimeStep, computed by STEMMUS_SCOPE
+            return self.get_start_time() + float(
+                np.asarray(self.state["bmiTime"]).ravel()[0]
+            )
         return self.get_start_time() + np.sum(self.state["TimeStep"][0])
 
     def get_start_time(self) -> float:
@@ -473,7 +542,7 @@ class StemmusScopeBmi(InapplicableBmiMethods, Bmi):
         if grid == 0:
             return 1
         if grid == 1:
-            return int(self.state["ModelSettings"]["mN"][0]) - 1
+            return int(np.asarray(self.state["ModelSettings"]["mN"]).ravel()[0]) - 1
 
         msg = f"Invalid grid identifier '{grid}'"
         raise ValueError(msg)
